@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "theater_origami"
+version = "0.1.0"
+name = "Theater Origami"
+tagline = "Folds a layered drawing into a 2D avatar for Theater Puppet"
+maintainer = "Theater"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Reads the drawing (PSD, SVG, PNGs) and saves the template and the GLB"
+
+[build]
+# The release zip: the add-on only (no tests, caches or builds)
+paths_exclude_pattern = ["__pycache__/", "/.git/", "/tests/", "/dist/", ".gitignore", "*.zip"]
