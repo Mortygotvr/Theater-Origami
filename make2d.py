@@ -107,13 +107,16 @@ def stateful(name):
 
 
 class Part:
-    def __init__(self, name, base, side, role, kind, states, order):
+    def __init__(self, name, base, side, role, kind, states, order, pts=None):
         self.name, self.base, self.side, self.role, self.kind = name, base, side, role, kind
         self.states = states    # [(state name, (rgba, x, y))], the default first
         self.order = order
+        self.pts = pts          # a vector part: its points [n, 2] (no pictures)
 
     @property
     def box(self):
+        if self.pts is not None:
+            return (float(self.pts[:, 0].min()), float(self.pts[:, 1].min()), float(self.pts[:, 0].max()), float(self.pts[:, 1].max()))
         xs = [p[1] for _, p in self.states] + [p[1] + p[0].shape[1] for _, p in self.states]
         ys = [p[2] for _, p in self.states] + [p[2] + p[0].shape[0] for _, p in self.states]
         return min(xs), min(ys), max(xs), max(ys)
@@ -201,7 +204,7 @@ def bleed(rgba, steps=4):
 
 def axis_of(part):
     """The part's long axis: (one end, the other end), through its pixels."""
-    pts = []
+    pts = [] if part.pts is None else [np.asarray(part.pts, np.float64)]
     for _, (rgba, x, y) in part.states:
         ys, xs = np.nonzero(rgba[..., 3] > 8)
         if len(xs):
@@ -371,7 +374,8 @@ class Plan:
 
 
 def _merged(parts):
-    return Part("", "", "", "", "", [s for p in parts for s in p.states], 0)
+    pts = [p.pts for p in parts if p.pts is not None]
+    return Part("", "", "", "", "", [s for p in parts for s in p.states], 0, np.concatenate(pts) if pts else None)
 
 
 # Spring settings by kind (Puppet's defaults for hair, a little stiffer for the rest)
@@ -525,6 +529,89 @@ def _material(name, img):
     return mat
 
 
+def make_bones(context, arm, plan):
+    """The plan's bones in the armature (what it had goes), the springs'
+    settings on their first bones."""
+    arm_data = arm.data
+    if context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    for o in context.view_layer.objects:
+        o.select_set(False)
+    context.view_layer.objects.active = arm
+    arm.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+    for b in list(eb):
+        eb.remove(b)
+    for n, (parent, head, tail) in plan.bones.items():
+        b = eb.new(n)
+        b.head, b.tail = plan.metres(*head), plan.metres(*tail)
+        if (b.tail - b.head).length < 1e-4:
+            b.tail = b.head + type(b.head)((0, 0, .02))
+        if parent:
+            b.parent = eb[parent]
+    for cname, kind, anchor, pts in plan.chains:
+        prev = eb[anchor]
+        for i in range(len(pts) - 1):
+            b = eb.new(f"{cname}_{i}")
+            b.head, b.tail = plan.metres(*pts[i], .0), plan.metres(*pts[i + 1], .0)
+            b.parent = prev
+            prev = b
+        end = eb.new(f"{cname}_end")
+        tip = pts[-1] + (pts[-1] - pts[-2]) * .3
+        end.head, end.tail = plan.metres(*pts[-1]), plan.metres(*tip)
+        end.parent = prev
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for cname, kind, _, _ in plan.chains:
+        bone = arm_data.bones.get(f"{cname}_0")
+        for k, v in SPRING_SETTINGS.get(kind, OTHER_SPRING).items():
+            bone[f"spring_{k}"] = float(v)
+
+
+def depth_of(plan, parts):
+    """depth(part, points) -> each point's depth (metres, towards the front)."""
+    S = plan.scale
+    # Depth: back to front, the head's front layers on a gentle dome (they
+    # slide over each other as the head turns); what's in front of the face
+    # but not on the head stays in front of the dome
+    fx0, fy0, fx1, fy1 = plan.face
+    fcx, fcy, fw, fh = (fx0 + fx1) / 2, (fy0 + fy1) / 2, fx1 - fx0, fy1 - fy0
+    dome_h = .2 * fw * S
+    # Every part on the head shares the dome, whatever its place in the order
+    # (eye whites behind the face too: a dome on one and not the other and
+    # the face's eye holes slide off them as the head turns)
+    def on_head(p):
+        return p.role in ("head", "face", "iris") or (p.role == "spring" and plan.in_face(p.centre))
+    first_dome = min((p.order for p in parts if on_head(p)), default=None)
+
+    def depth(p, xy):
+        base = np.full(len(xy), p.order * .002)
+        if first_dome is None or p.order < first_dome:
+            return base
+        if not on_head(p):
+            return base + dome_h
+        q = 1 - .8 * ((xy[:, 0] - fcx) / (fw * .6)) ** 2 - .5 * ((xy[:, 1] - fcy) / (fh * .75)) ** 2
+        return base + dome_h * np.sqrt(np.clip(q, 0, 1))
+    return depth
+
+
+def skin(obj, arm, weights):
+    """The weights as vertex groups; the armature moves it."""
+    groups = {}
+    for i, w in enumerate(weights):
+        total = sum(w.values()) or 1
+        for bname, v in w.items():
+            if v > 1e-4:
+                groups.setdefault(bname, {}).setdefault(round(v / total, 4), []).append(i)
+    for bname, by in groups.items():
+        vg = obj.vertex_groups.get(bname) or obj.vertex_groups.new(name=bname)
+        for v, idx in by.items():
+            vg.add(idx, v, "REPLACE")
+    obj.parent = arm
+    mod = obj.modifiers.new("Armature", "ARMATURE")
+    mod.object = arm
+
+
 def build(context, drawing, height=1.5, name="Avatar2D"):
     """The avatar in a new collection. Returns (armature, notes)."""
     parts, notes = parts_of(drawing)
@@ -551,57 +638,9 @@ def build(context, drawing, height=1.5, name="Avatar2D"):
     arm_data = bpy.data.armatures.new(name)
     arm = bpy.data.objects.new(name, arm_data)
     coll.objects.link(arm)
-    for o in context.view_layer.objects:
-        o.select_set(False)
-    context.view_layer.objects.active = arm
-    arm.select_set(True)
-    bpy.ops.object.mode_set(mode="EDIT")
-    eb = arm_data.edit_bones
-    for n, (parent, head, tail) in plan.bones.items():
-        b = eb.new(n)
-        b.head, b.tail = plan.metres(*head), plan.metres(*tail)
-        if (b.tail - b.head).length < 1e-4:
-            b.tail = b.head + type(b.head)((0, 0, .02))
-        if parent:
-            b.parent = eb[parent]
-    for cname, kind, anchor, pts in plan.chains:
-        prev = eb[anchor]
-        for i in range(len(pts) - 1):
-            b = eb.new(f"{cname}_{i}")
-            b.head, b.tail = plan.metres(*pts[i], .0), plan.metres(*pts[i + 1], .0)
-            b.parent = prev
-            prev = b
-        end = eb.new(f"{cname}_end")
-        tip = pts[-1] + (pts[-1] - pts[-2]) * .3
-        end.head, end.tail = plan.metres(*pts[-1]), plan.metres(*tip)
-        end.parent = prev
-    bpy.ops.object.mode_set(mode="OBJECT")
-    for cname, kind, _, _ in plan.chains:
-        bone = arm_data.bones.get(f"{cname}_0")
-        for k, v in SPRING_SETTINGS.get(kind, OTHER_SPRING).items():
-            bone[f"spring_{k}"] = float(v)
-
-    # Depth: back to front, the head's front layers on a gentle dome (they
-    # slide over each other as the head turns); what's in front of the face
-    # but not on the head stays in front of the dome
-    fx0, fy0, fx1, fy1 = plan.face
-    fcx, fcy, fw, fh = (fx0 + fx1) / 2, (fy0 + fy1) / 2, fx1 - fx0, fy1 - fy0
-    dome_h = .2 * fw * S
-    # Every part on the head shares the dome, whatever its place in the order
-    # (eye whites behind the face too: a dome on one and not the other and
-    # the face's eye holes slide off them as the head turns)
-    def on_head(p):
-        return p.role in ("head", "face", "iris") or (p.role == "spring" and plan.in_face(p.centre))
-    first_dome = min((p.order for p in parts if on_head(p)), default=None)
-
-    def depth(p, xy):
-        base = np.full(len(xy), p.order * .002)
-        if first_dome is None or p.order < first_dome:
-            return base
-        if not on_head(p):
-            return base + dome_h
-        q = 1 - .8 * ((xy[:, 0] - fcx) / (fw * .6)) ** 2 - .5 * ((xy[:, 1] - fcy) / (fh * .75)) ** 2
-        return base + dome_h * np.sqrt(np.clip(q, 0, 1))
+    make_bones(context, arm, plan)
+    depth = depth_of(plan, parts)
+    fh = plan.face[3] - plan.face[1]
 
     cell = int(max(8, min(48, round(fh / 16))))
     made_tiles = {}
@@ -647,19 +686,7 @@ def build(context, drawing, height=1.5, name="Avatar2D"):
         me.materials.append(mat)
         # Bones
         weights = _weights(plan, p, xy)
-        groups = {}
-        for i, w in enumerate(weights):
-            total = sum(w.values()) or 1
-            for bname, v in w.items():
-                if v > 1e-4:
-                    groups.setdefault(bname, {}).setdefault(round(v / total, 4), []).append(i)
-        for bname, by in groups.items():
-            vg = obj.vertex_groups.get(bname) or obj.vertex_groups.new(name=bname)
-            for v, idx in by.items():
-                vg.add(idx, v, "REPLACE")
-        obj.parent = arm
-        mod = obj.modifiers.new("Armature", "ARMATURE")
-        mod.object = arm
+        skin(obj, arm, weights)
         # The head's bends
         bends = _bends(plan, p, xy)
         if bends:
@@ -667,6 +694,7 @@ def build(context, drawing, height=1.5, name="Avatar2D"):
             base = np.array(verts, np.float32)
             for k, d in bends.items():
                 key = obj.shape_key_add(name=k, from_mix=False)
+                key.value = 0.0     # (Blender 5 starts a new one at 1: the GLB would start bent)
                 co = base.copy()
                 co[:, 0] += d[:, 0] * S
                 co[:, 2] -= d[:, 1] * S
@@ -874,6 +902,15 @@ class ORIGAMI_OT_export(bpy.types.Operator, ExportHelper):
         if arm is None:
             self.report({"ERROR"}, "Select the 2D avatar (its armature or a part)")
             return {"CANCELLED"}
+        from . import vector
+        if arm.get(vector.VECTOR):
+            try:
+                n, notes = vector.export_vector(context, arm, self.filepath)
+            except ValueError as e:
+                self.report({"ERROR"}, str(e))
+                return {"CANCELLED"}
+            vector._say(self, f"Exported {os.path.basename(self.filepath)}: {n} parts", notes, f"{arm.name}: exported")
+            return {"FINISHED"}
         n = export_glb(context, arm, self.filepath)
         self.report({"INFO"}, f"Exported {os.path.basename(self.filepath)}: {n} parts, {len(tiles.stored(arm))} tiles")
         return {"FINISHED"}
@@ -898,6 +935,9 @@ class ORIGAMI_PT_panel(bpy.types.Panel):
             box = lay.box()
             box.label(text=f"{arm.name}: {len([o for o in arm.children if o.type == 'MESH'])} parts, {len(tiles.stored(arm))} tiles", icon="ARMATURE_DATA")
         lay.label(text="In Puppet: the avatar script cartoon_2d.rhai.")
+        lay.separator()
+        from . import vector
+        vector.draw_panel(lay, context)
 
 
 REPORT = "Theater Origami report"

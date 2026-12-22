@@ -123,3 +123,37 @@ the bends, the drawn mouth and eyes, the irises following your gaze, a hop
 when you talk, a stretch when surprised, the blush and the marks with your
 mood, and an optional "on twos" held look. Open the script to change any of
 it: it reloads while the avatar runs.
+
+## Vectors: a face that morphs (SVG, kept as curves)
+
+Instead of drawn states, an SVG can stay vectors, and the face then moves
+smoothly, the way a 3D face does: the mouth opens as far as yours does, the
+lids follow your eyes. In the Theater Origami tab:
+
+1. **Load SVG…**: every shape becomes a curve: its fill, its line (the line
+   keeps its width and colour). Name your layers, groups and shapes as above
+   (Inkscape: the Layers and Objects panel): `face`, `eye_L`, `eye_R`,
+   `brow_L`, `brow_R`, `nose`, `mouth`, `hair_front`… Inside an eye's group,
+   `white`, `iris` or `pupil` close with the lid, `lower` names the lower lid,
+   anything else (the lash, the lid's line) is the upper lid.
+2. **Auto Rig**: the bones, and a first guess of each ARKit shape: `jawOpen`
+   lowers the lower lip (and the chin a little), `mouthSmileLeft` lifts that
+   corner, `eyeBlinkLeft` brings the upper lid down onto a closed line,
+   `browInnerUp` lifts the inner ends of the brows, and some thirty more.
+3. **The sliders**: try each shape. The pencil next to one opens every curve
+   on it: move the points and their handles until it looks right, then
+   **Done**. **Add Shape** makes any other ARKit shape the same way. Auto Rig
+   again never touches a shape that's already there.
+4. **Export GLB**: meshes with every shape, the head's bends and the bones.
+
+Rules for vectors:
+- **Move points, never add or remove them**: a shape is the same curve with
+  its points somewhere else.
+- **A line drawn with a brush or a calligraphy pen is a filled shape**: it
+  bends as well as any other.
+- **Gradients come out in one colour**, blur and filters not at all: flat
+  colours are the look. Turn text into paths, unlink clones.
+- **Hidden layers, `_guide…` and `background` are left out.**
+
+In Theater Puppet the face tracking moves the shapes by their ARKit names,
+without a script; `cartoon_2d.rhai` adds the bends, the gaze and the hop.

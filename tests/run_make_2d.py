@@ -131,6 +131,9 @@ data = open(out, "rb").read()
 n = struct.unpack("<I", data[12:16])[0]
 doc = json.loads(data[20:20 + n])
 nodes = [x["name"] for x in doc["nodes"]]
+# Every shape starts at 0 (the drawing as drawn, not bent)
+for m in doc["meshes"]:
+    assert not any(m.get("weights", [])), (m["name"], m.get("weights"))
 for b in ("Hips", "Spine2", "Neck", "Head", "LeftArm", "RightHand", "LeftUpLeg", "RightFoot", "iris_L", "iris_R",
           "spring_hair_1_0", "spring_hair_2_end"):
     assert b in nodes, (b, nodes)
